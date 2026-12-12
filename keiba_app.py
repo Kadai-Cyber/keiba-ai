@@ -102,7 +102,7 @@ def save_prediction_log(meta: dict, df_res: pd.DataFrame):
     log_df["passing_order"] = ""
 
     if os.path.exists(HISTORY_FILE):
-        old_df = pd.read_csv(HISTORY_FILE, dtype={"race_id": str})
+        old_df = pd.read_csv(HISTORY_FILE, dtype={"race_id": str, "finish_time": object, "passing_order": object})
         old_df = old_df[old_df["race_id"] != str(meta.get("race_id", ""))]
         combined = pd.concat([old_df, log_df], ignore_index=True)
     else:
@@ -441,24 +441,20 @@ def fetch_race_result(race_id: str, is_nar: bool = False):
             continue
         umaban = int(u_txt)
 
-        # 走破タイム
         time_el = row.select_one("td.Time span.RaceTime") or row.select_one("td.Time")
         finish_time = time_el.get_text(strip=True) if time_el else ""
 
-        # 上がり3F
         l3f_el = row.select_one("td.Time.BgBlue02") or row.select_one("td.Time.BgRed02") or row.select_one("td.Time.BgYellow")
         last_3f = None
         if l3f_el and re.match(r"^\d{2}\.\d$", l3f_el.get_text(strip=True)):
             last_3f = float(l3f_el.get_text(strip=True))
         else:
-            # クラス名が変わっている場合はtdから 30.0〜49.9 形式を探索
             for td in tds[7:]:
                 t = td.get_text(strip=True)
                 if re.match(r"^[34]\d\.\d$", t):
                     last_3f = float(t)
                     break
 
-        # コーナー通過順位 (例: 2-2-2-1)
         pass_el = row.select_one("td.PassageRate")
         passing_order = pass_el.get_text(strip=True) if pass_el else ""
         if not passing_order:
@@ -481,13 +477,18 @@ def fetch_race_result(race_id: str, is_nar: bool = False):
     return pd.DataFrame(results), f"✅ レース結果（全{len(results)}頭分の着順・タイム・上がり3F・通過順位）を取得しました！"
 
 # ==========================================
-# 4. コース別自己学習ロジック
+# 4. コース別自己学習ロジック（型エラー修正済み）
 # ==========================================
 def learn_course_from_result(race_id: str, res_df: pd.DataFrame, learning_rate: float = 0.12):
     if not os.path.exists(HISTORY_FILE):
         return None, "予想履歴ファイルが見つかりません。"
 
     hist_df = pd.read_csv(HISTORY_FILE, dtype={"race_id": str})
+    # 空列がfloat扱いになって文字列代入で落ちるのを防止
+    for col in ["finish_time", "passing_order"]:
+        if col in hist_df.columns:
+            hist_df[col] = hist_df[col].astype("object")
+
     race_mask = hist_df["race_id"] == str(race_id)
     race_df = hist_df[race_mask].copy()
     if race_df.empty:
@@ -502,13 +503,12 @@ def learn_course_from_result(race_id: str, res_df: pd.DataFrame, learning_rate: 
     for _, r in res_df.iterrows():
         m = race_mask & (hist_df["馬番"] == int(r["馬番"]))
         hist_df.loc[m, "actual_rank"] = int(r["rank"])
-        hist_df.loc[m, "finish_time"] = r.get("finish_time", "")
+        hist_df.loc[m, "finish_time"] = str(r.get("finish_time", ""))
         if pd.notna(r.get("last_3f")):
             hist_df.loc[m, "last_3f"] = float(r["last_3f"])
-        hist_df.loc[m, "passing_order"] = r.get("passing_order", "")
+        hist_df.loc[m, "passing_order"] = str(r.get("passing_order", ""))
     hist_df.to_csv(HISTORY_FILE, index=False, encoding="utf-8-sig")
 
-    # 1〜3着馬を抽出
     top3_df = res_df[res_df["rank"] <= 3]
     top3_umabans = top3_df["馬番"].astype(int).tolist()
     winners = race_df[race_df["馬番"].isin(top3_umabans)]
@@ -533,11 +533,9 @@ def learn_course_from_result(race_id: str, res_df: pd.DataFrame, learning_rate: 
     for p_str in top3_df["passing_order"].dropna():
         nums = [int(x) for x in re.findall(r"\d+", str(p_str))]
         if nums:
-            # 4角（最終通過順位）の相対位置 (0.0=先頭, 1.0=最後方)
             pos_ratios.append(nums[-1] / n_horses)
     if pos_ratios:
         avg_pos = float(np.mean(pos_ratios))
-        # 平均位置が前寄り(0.35未満)なら正、後ろ寄り(0.55超)なら負へ更新
         race_bias = (0.45 - avg_pos) * 4.0
         entry["front_bias"] = round(float(np.clip(entry["front_bias"] * 0.7 + race_bias * 0.3, -2.5, 2.5)), 2)
 
@@ -596,10 +594,8 @@ def run_simulation(df, venue, surface, distance, track_cond, weather, track_bias
         r_text = []
         waku, weight, diff, style = row["枠"], row["馬体重"], row["増減"], row["脚質"]
 
-        # 0. 地力スコア
         power_s = float(row["地力"])
 
-        # 1. 騎手の戦績＆レース運び評価
         j_info = get_jockey_info(row["騎手"])
         j_s = j_info["rank"]
         j_tags = j_info["tags"]
@@ -623,7 +619,6 @@ def run_simulation(df, venue, surface, distance, track_cond, weather, track_bias
             j_s += 1.5
             r_text.append("逃げペース配分◎")
 
-        # 2. 枠順バイアス評価
         if profile["turf_start"]:
             w_s = (waku - 4.5) * profile["outer_adv"] * 0.6
             if waku >= 7:
@@ -642,7 +637,6 @@ def run_simulation(df, venue, surface, distance, track_cond, weather, track_bias
             w_s += 2.0
             r_text.append("イン有利バイアス◎")
 
-        # 3. 馬場 × 馬体重 × 斤量比
         c_s = 0.0
         if track_cond in ["稍重", "重", "不良"] or weather in ["雨", "小雨"]:
             if surface == "芝":
@@ -667,7 +661,6 @@ def run_simulation(df, venue, surface, distance, track_cond, weather, track_bias
         if row["斤量"] <= 54.0:
             r_text.append(f"軽斤量({row['斤量']}kg)")
 
-        # 4. ペース × 脚質 ＋ コース別学習済み通過順位バイアス
         pc_s = 0.0
         if pace_val >= 0.5:
             if style == "逃げ":
@@ -703,7 +696,6 @@ def run_simulation(df, venue, surface, distance, track_cond, weather, track_bias
             elif style == "差し":
                 pc_s += 1.5
 
-        # コース別の学習済み脚質傾向を加算
         if abs(learned_front_bias) >= 0.2:
             if style in ["逃げ", "先行"]:
                 pc_s += learned_front_bias
@@ -739,7 +731,6 @@ def run_simulation(df, venue, surface, distance, track_cond, weather, track_bias
     df_calc["総合展開指数"] = np.round(scores, 1)
     df_calc["展開評価コメント"] = reasons
 
-    # モンテカルロ・シミュレーション（10,000回試行）
     sim_matrix = np.zeros((n_sim, n_horses))
     for i, (_, row) in enumerate(df_calc.iterrows()):
         j_info = get_jockey_info(row["騎手"])
@@ -834,7 +825,6 @@ with tab1:
                 else:
                     st.error(msg)
 
-    # 適用中のコース別学習ステータスを表示
     active_learning = get_course_learning(venue, surface)
     learned_n = active_learning["learned_races"]
     bias_txt = "前残り傾向" if active_learning["front_bias"] > 0.3 else ("差し傾向" if active_learning["front_bias"] < -0.3 else "フラット")
@@ -876,7 +866,6 @@ with tab1:
 
             st.divider()
 
-            # 予想①：モンテカルロ法
             st.subheader("🎲 予想①：モンテカルロ法（10,000回シミュレーション統計）")
             mc_cols = ["印", "枠", "馬番", "馬名", "人気", "オッズ", "勝率(%)", "複勝率(%)", "単勝期待値(%)", "妙味スコア"]
             st.dataframe(
@@ -894,7 +883,6 @@ with tab1:
 
             st.divider()
 
-            # 予想②：展開予想
             st.subheader(f"🌪️ 予想②：展開＆騎手特徴予想（{venue}{surface}{distance}m・{weather}/{track_cond}）")
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("逃げ / 先行頭数", f"{flow_info['n_escape']}頭 / {flow_info['n_lead']}頭")
@@ -907,7 +895,6 @@ with tab1:
             flow_cols = ["印", "枠", "馬番", "馬名", "騎手", "騎手特徴", "脚質", "総合展開指数", "展開評価コメント"]
             st.dataframe(result_df[flow_cols], use_container_width=True, hide_index=True)
 
-            # 推奨買い目
             h, t, a = result_df.iloc[0], result_df.iloc[1], result_df.iloc[2]
             st.subheader("🎫 推奨買い目（ワイド ＆ 三連複フォーメーション）")
             col_b1, col_b2 = st.columns(2)
@@ -963,7 +950,6 @@ with tab2:
                 else:
                     st.error(msg)
 
-        # 手動入力の保険（結果ページが取れないとき用）
         with st.expander("🛠️ うまく取得できない場合：手動で1〜3着を入力して学習"):
             c1, c2, c3 = st.columns(3)
             r1 = c1.number_input("1着の馬番", 1, 18, 1)
